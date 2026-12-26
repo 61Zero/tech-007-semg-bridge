@@ -1,0 +1,178 @@
+import os, sys, glob
+import numpy as np
+import pandas as pd
+from scipy.signal import butter, sosfiltfilt, iirnotch, tf2sos
+from sklearn.preprocessing import StandardScaler
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import classification_report, confusion_matrix
+import joblib
+
+FS_NOMINAL = 1000
+WIN_MS = 250
+STEP_MS = 50
+CONFIDENCE_THRESHOLD = 0.75
+
+CHANNELS = ["ch0", "ch1", "ch2", "ch3"]
+CLASSES = {0: "rest", 1: "fist", 2: "open_hand", 3: "pinch", 4: "wrist_flex"}
+
+SOS_BANDPASS = butter(4, [20, 450], btype="bandpass", fs=FS_NOMINAL, output="sos")
+_b, _a = iirnotch(50, Q=30, fs=FS_NOMINAL)
+SOS_NOTCH = tf2sos(_b, _a)
+
+def detect_fs_and_segments(df):
+    ts = df["timestamp_us"].values
+    if len(ts) < 2:
+        return FS_NOMINAL, [df]
+    diffs = np.diff(ts)
+    diffs = diffs[diffs > 0]
+    fs_est = 1e6 / np.median(diffs) if len(diffs) else FS_NOMINAL
+
+    idx = df["sample_idx"].values
+    segs, start = [], 0
+    for i in range(1, len(idx)):
+        if idx[i] - idx[i - 1] > 2:
+            segs.append(df.iloc[start:i].reset_index(drop=True))
+            start = i
+    segs.append(df.iloc[start:].reset_index(drop=True))
+    return fs_est, segs
+
+def apply_filters(x):
+    x = sosfiltfilt(SOS_BANDPASS, x, axis=0)
+    x = sosfiltfilt(SOS_NOTCH, x, axis=0)
+    return x
+
+def features(window, fs):
+    feats = []
+    for c in range(window.shape[1]):
+        s = window[:, c]
+        rms = np.sqrt(np.mean(s ** 2))
+        mav = np.mean(np.abs(s))
+        wl = np.sum(np.abs(np.diff(s)))
+        zc = np.sum((s[:-1] * s[1:]) < 0)
+        fft = np.abs(np.fft.rfft(s))
+        freqs = np.fft.rfftfreq(len(s), d=1 / fs)
+        power = np.sum(fft ** 2) + 1e-12
+        mean_freq = np.sum(freqs * fft ** 2) / power
+        feats.extend([rms, mav, wl, zc, mean_freq, power])
+    return np.array(feats)
+
+def window_segments(segs, fs, label):
+    win = int(WIN_MS / 1000 * fs)
+    step = int(STEP_MS / 1000 * fs)
+    feat_base = ["rms", "mav", "wl", "zc", "mean_freq", "power"]
+    feature_names = [f"{ch}_{f}" for ch in CHANNELS for f in feat_base]
+
+    Xtr, ytr, Xte, yte = [], [], [], []
+    for seg in segs:
+        if len(seg) < win:
+            continue
+        data = seg[CHANNELS].values.astype(float)
+        filt = apply_filters(data)
+        n_win = (len(filt) - win) // step + 1
+        if n_win < 4:
+            for i in range(n_win):
+                Xtr.append(features(filt[i * step:i * step + win], fs))
+                ytr.append(label)
+            continue
+        split = int(n_win * 0.75)
+        for i in range(n_win):
+            f = features(filt[i * step:i * step + win], fs)
+            if i < split:
+                Xtr.append(f)
+                ytr.append(label)
+            else:
+                Xte.append(f)
+                yte.append(label)
+    return (np.array(Xtr) if Xtr else np.empty((0, 24)), np.array(ytr),
+            np.array(Xte) if Xte else np.empty((0, 24)), np.array(yte),
+            feature_names)
+
+def main(csv_dir="."):
+    files = sorted(glob.glob(os.path.join(csv_dir, "semg_*.csv")))
+    if not files:
+        print(f"Не найдено semg_*.csv в {csv_dir}")
+        return
+
+    Xtr_all, ytr_all, Xte_all, yte_all = [], [], [], []
+    feature_names, fs_all = None, []
+
+    for f in files:
+        df = pd.read_csv(f)
+        need = {"sample_idx", "timestamp_us", "ch0", "ch1", "ch2", "ch3", "label"}
+        if not need.issubset(df.columns):
+            print(f"[SKIP] {f}: не хватает колонок")
+            continue
+        labels = df["label"].unique()
+        if len(labels) != 1:
+            print(f"[WARN] {f}: несколько меток {labels}, берём первую")
+        label = int(labels[0])
+        if label not in CLASSES:
+            print(f"[SKIP] {f}: неизвестная метка {label}")
+            continue
+
+        fs_est, segs = detect_fs_and_segments(df)
+        fs_all.append(fs_est)
+        print(f"[{os.path.basename(f)}] метка={CLASSES[label]}, "
+              f"fs≈{fs_est:.1f} Гц, сегментов={len(segs)}")
+
+        Xtr, ytr, Xte, yte, fnames = window_segments(segs, FS_NOMINAL, label)
+        feature_names = fnames
+        Xtr_all.extend(Xtr)
+        ytr_all.extend(ytr)
+        Xte_all.extend(Xte)
+        yte_all.extend(yte)
+
+    if not Xtr_all:
+        print("Нет данных для обучения.")
+        return
+
+    X_train, y_train = np.array(Xtr_all), np.array(ytr_all)
+    X_test, y_test = np.array(Xte_all), np.array(yte_all)
+
+    print(f"\nОкон: train={len(X_train)}, test={len(X_test)}")
+    print(f"Классы train: {np.unique(y_train, return_counts=True)}")
+    print(f"Классы test : {np.unique(y_test, return_counts=True)}")
+    print(f"Средняя fs: {np.mean(fs_all):.1f} Гц")
+
+    scaler = StandardScaler()
+    X_train_s = scaler.fit_transform(X_train)
+    X_test_s = scaler.transform(X_test) if len(X_test) else np.empty((0, X_train.shape[1]))
+
+    lda = LinearDiscriminantAnalysis()
+    lda.fit(X_train_s, y_train)
+    rf = RandomForestClassifier(n_estimators=200, random_state=42)
+    rf.fit(X_train_s, y_train)
+
+    for name, m in [("LDA", lda), ("RandomForest", rf)]:
+        print(f"\n=== {name} ===")
+        print(f"Train acc: {np.mean(m.predict(X_train_s) == y_train):.3f}")
+        if len(X_test):
+            pred = m.predict(X_test_s)
+            print(f"Test acc:  {np.mean(pred == y_test):.3f}")
+            print(confusion_matrix(y_test, pred))
+            tgt = [CLASSES[c] for c in np.unique(y_test)]
+            print(classification_report(y_test, pred, target_names=tgt))
+
+    bundle = {
+        "lda": lda,
+        "rf": rf,
+        "scaler": scaler,
+        "scaler_mean": scaler.mean_.tolist(),
+        "scaler_scale": scaler.scale_.tolist(),
+        "sos_bandpass": SOS_BANDPASS.tolist(),
+        "sos_notch": SOS_NOTCH.tolist(),
+        "feature_names": feature_names,
+        "channels": CHANNELS,
+        "fs": FS_NOMINAL,
+        "fs_estimated": float(np.mean(fs_all)),
+        "classes": CLASSES,
+        "confidence_threshold": CONFIDENCE_THRESHOLD,
+        "win_ms": WIN_MS,
+        "step_ms": STEP_MS,
+    }
+    joblib.dump(bundle, "model.pkl")
+    print("\nСохранено в model.pkl")
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else ".")
